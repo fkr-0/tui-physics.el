@@ -1,0 +1,4 @@
+; -*- mode: emacs-lisp; lexical-binding: t -*-
+
+;; Keep the bootstrap dependency-free. Add package archives only when a concrete
+;; dependency is justified by the declarative UI/TUI architecture.

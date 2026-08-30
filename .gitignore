@@ -7,3 +7,6 @@
 *.tmp
 .vscode/
 .idea/
+/.eldev
+/Eldev-local
+*.elc
