@@ -8,5 +8,6 @@
 .vscode/
 .idea/
 /.eldev
+/.ws-bridge/
 /Eldev-local
 *.elc
