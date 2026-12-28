@@ -42,11 +42,50 @@ The current public slice includes:
 - reducer results with next state, semantic actions, and deferred effects;
 - deterministic fixed-cell string rendering;
 - an Emacs buffer backend that is strictly a projection;
-- an executable Emacs demo in `examples/demo.el`;
+- faces, shown by the buffer backend;
+- a plugin system for node kinds, effects and reducer wrappers;
+- an optional interactive runtime, `tui-physics-app`;
+- a bundled widget plugin, `tui-physics-widgets`;
+- runnable examples in `examples/`;
 - ERT coverage through Eldev.
 
 Runtime dependency: **Emacs 29.1+ only**. `cl-lib` is built into Emacs. Eldev is
 a development/test tool, not a runtime dependency.
+
+## Quick start
+
+Install the package from GitHub:
+
+```elisp
+(package-vc-install "https://github.com/fkr-0/tui-physics.el")
+```
+
+Then define and run an app:
+
+```elisp
+(require 'tui-physics-app)
+
+(tui-physics-app-run
+ (tui-physics-app
+  :name "Counter"
+  :state 0
+  :view (lambda (count)
+          (tui-physics-node
+           :kind 'text :props (list :text (format "Count: %d" count))))
+  :reducer (lambda (count impulse)
+             (tui-physics-update
+              (if (equal (tui-physics-impulse-payload impulse) "+")
+                  (1+ count)
+                count)))))
+```
+
+Press `+` to count and `q` to quit.
+
+| library               | contents                                              |
+| --------------------- | ----------------------------------------------------- |
+| `tui-physics`         | pure core: scenes, layout, focus, rendering, plugins  |
+| `tui-physics-app`     | optional runtime: keys, ticks, effects, resizing      |
+| `tui-physics-widgets` | optional plugin: panel, border, progress, list, grid  |
 
 ## Scene API
 
@@ -93,6 +132,7 @@ Common properties:
 | `:disabled`                  | exclude a focusable node from focus navigation                  |
 | `:text`                      | text payload for a `text` node                                  |
 | `:fill-char`                 | one-cell character used to paint a node rectangle               |
+| `:face`                      | face for the node rectangle; ignored by plain string output     |
 
 `fill` implies a grow weight of one on the parent's main axis unless `:grow` is
 given explicitly.
@@ -193,16 +233,115 @@ tests.
 The buffer stores only `tui-physics-buffer-frame`, the last projected frame.
 Application state remains outside the backend.
 
-### Demo
+## Interactive apps
 
-Load `examples/demo.el`, then run:
+`tui-physics-app` joins an initial state, a view and a reducer. Beyond the
+required `:name`, `:view` and `:reducer` it accepts `:state`, `:plugins`,
+`:tick-interval`, `:quit-keys`, `:width` and `:height`.
 
-```text
-M-x tui-physics-demo
+- Keys arrive as `key` impulses whose payload is a key description string:
+  `"a"`, `"SPC"`, `"RET"`, `"TAB"`, `"<backtab>"`, `"<up>"`.
+- `q` quits unless `:quit-keys` says otherwise. `C-c C-q` always quits.
+- With `:tick-interval`, `tick` impulses advance a logical clock.
+- Built-in effects are `message` (a string), `quit`, and `after`
+  (`(:delay SECONDS :impulse IMPULSE)`).
+- A failing effect becomes an `effect-error` impulse with a
+  `(:type TYPE :error ERROR)` payload.
+
+Use `tui-physics-app-send` to deliver impulses from processes, timers or other
+code. It does nothing once the app has stopped.
+
+## Plugins
+
+A plugin is a value bundling any of these extension points:
+
+| extension point | purpose                                    | used by |
+| --------------- | ------------------------------------------ | ------- |
+| `:kinds`        | new node kinds                             | core    |
+| `:effects`      | handlers `(app payload)` that perform IO   | runtime |
+| `:wrap-reducer` | middleware around the application reducer  | runtime |
+| `:start`        | function of the app, called when it starts | runtime |
+
+There are three sorts of node kind:
+
+| sort      | supply                      | result                                  |
+| --------- | --------------------------- | --------------------------------------- |
+| composite | `:expand`                   | a scene built from other kinds          |
+| leaf      | `:measure` and `:paint`     | rows of text for the given width/height |
+| container | `:measure` and `:layout`    | one rectangle per child                 |
+
+This plugin adds a composite `button` and a `beep` effect:
+
+```elisp
+(defconst my-plugin
+  (tui-physics-plugin
+   :name 'my-plugin
+   :kinds
+   (list (tui-physics-kind
+          'button
+          :expand
+          (lambda (node)
+            (tui-physics-node
+             :kind 'text
+             :props (list :text (format "[ %s ]"
+                                        (plist-get (tui-physics-node-props node)
+                                                   :label)))))))
+   :effects
+   (list (cons 'beep (lambda (_app _payload) (ding))))))
 ```
 
-The demo builds a scene from plain data and projects it into a regular Emacs
-buffer.
+The expansion takes over the key, size, grow, focus and face properties of the
+original node, so `button` can be focused and laid out like a primitive.
+
+Make a plugin available in one of three ways:
+
+```elisp
+;; To one app.
+(tui-physics-app :name "Mine" :view #'my-view :reducer #'my-reducer
+                 :plugins (list my-plugin))
+
+;; To everything, for example from an init file.
+(tui-physics-register-plugin my-plugin)
+
+;; To a stretch of code, for example in a test.
+(tui-physics-with-registry (tui-physics-registry my-plugin)
+  (tui-physics-render-string
+   (tui-physics-node :kind 'button :props '(:label "OK")) 10 1))
+```
+
+Loading a plugin file should only define the plugin, not register it.
+Conflicting kinds or effects, and missing `:requires`, are errors at
+registration. Registering a plugin again under the same name replaces it.
+
+### Bundled widgets
+
+`tui-physics-widgets-plugin` provides:
+
+| kind       | properties                                    |
+| ---------- | --------------------------------------------- |
+| `panel`    | `:title`, `:padding`, `:gap`; wraps children  |
+| `border`   | `:title`                                      |
+| `progress` | `:value` from 0 to 1                          |
+| `list`     | `:items`, `:selected`, `:selected-face`       |
+| `grid`     | `:columns`, `:gap`; wraps children            |
+
+## Examples
+
+| file                              | shows                                           |
+| --------------------------------- | ----------------------------------------------- |
+| `demo.el`                         | static scene, no runtime                        |
+| `tui-physics-example-counter.el`  | smallest interactive app                        |
+| `tui-physics-example-todo.el`     | text input, focus, saving through an effect     |
+| `tui-physics-example-monitor.el`  | ticks, live sampling, dashboard layout          |
+| `tui-physics-example-bounce.el`   | deterministic animation on a custom container   |
+| `tui-physics-example-sparkline.el`| plugin adding a leaf kind                       |
+| `tui-physics-example-undo.el`     | plugin wrapping any reducer                     |
+
+Run one from the repository root, in a terminal or a graphical frame:
+
+```bash
+emacs -Q -L . -L examples -l tui-physics-example-todo -f tui-physics-example-todo
+```
 
 ## Public API map
 
@@ -212,6 +351,7 @@ scene
   tui-physics-node-*
   tui-physics-walk
   tui-physics-validate-scene
+  tui-physics-expand
   tui-physics-measure
 
 geometry/layout
@@ -239,6 +379,28 @@ projection
   tui-physics-render-frame-string
   tui-physics-render-string
   tui-physics-render-buffer
+
+plugins
+  tui-physics-plugin / tui-physics-plugin-*
+  tui-physics-kind / tui-physics-kind-*
+  tui-physics-registry / tui-physics-registry-*
+  tui-physics-registry-add
+  tui-physics-register-plugin
+  tui-physics-with-registry
+  tui-physics-active-registry
+
+runtime (tui-physics-app)
+  tui-physics-app / tui-physics-app-state
+  tui-physics-app-run
+  tui-physics-app-start
+  tui-physics-app-send
+  tui-physics-app-render
+  tui-physics-app-add-cleanup
+  tui-physics-app-stop
+  tui-physics-app-quit
+
+widgets (tui-physics-widgets)
+  tui-physics-widgets-plugin
 ```
 
 ## Current boundaries
@@ -251,10 +413,9 @@ full terminal emulator.
 - The fixed-cell text backend currently requires display-width-one glyphs. Wide
   glyph/grapheme handling should be added as a backend capability with dedicated
   cell-width tests rather than hidden heuristics.
-- There is no built-in effect executor, async scheduler, event loop, widget
-  lifecycle, or application store. Those are intentionally outside the pure
-  core.
-- Styling/faces are not yet part of the renderer-neutral scene model.
+- The core has no effect executor, scheduler or event loop. Those live in the
+  optional `tui-physics-app` runtime.
+- The runtime handles keyboard input only, not the mouse.
 
 These are explicit scope boundaries, not stateful compatibility layers.
 
@@ -265,9 +426,13 @@ Requirements: Emacs 29.1+ and Eldev.
 ```bash
 eldev test
 eldev lint
-eldev compile
+eldev compile --warnings-as-errors
 git diff --check
 ```
+
+To release: set the version in `tui-physics.el` and
+`tui-physics-widgets-plugin`, date the entry in [`CHANGELOG.md`](CHANGELOG.md),
+run the checks above, commit, tag `vX.Y.Z`, and run `eldev package`.
 
 See [`docs/architecture.md`](docs/architecture.md) for invariants and extension
 guidance.

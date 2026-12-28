@@ -3,10 +3,10 @@
 ;; Copyright (C) 2026
 
 ;; Author: tui-physics.el contributors
-;; Version: 0.2.0
+;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: terminals, ui, tools
-;; URL: https://example.invalid/tui-physics.el
+;; URL: https://github.com/fkr-0/tui-physics.el
 
 ;;; Commentary:
 
@@ -16,7 +16,10 @@
 ;; impulses passed to application reducers, while stable node keys model
 ;; identity and focus across frames.
 ;;
-;; The package intentionally owns no application state and no renderer state.
+;; Plugins extend the vocabulary with new node kinds.  They are plain values
+;; collected in an immutable registry; see `tui-physics-plugin'.
+;;
+;; This file intentionally owns no application state and no renderer state.
 ;; Its deterministic core is useful both for tests and for real projections.
 
 ;;; Code:
@@ -41,7 +44,9 @@ PROPS is a property list.  CHILDREN is a list of `tui-physics-node' values."
 (cl-defstruct (tui-physics-placement
                (:constructor tui-physics--placement-create))
   "The renderer-independent placement of one declarative node."
-  key kind rect clip props)
+  key kind rect clip props
+  ;; List of strings to paint inside the padded rectangle, one per row.
+  content)
 
 (cl-defstruct (tui-physics-frame
                (:constructor tui-physics--frame-create))
@@ -65,6 +70,174 @@ STATE is the next application state.  ACTIONS are inspectable semantic actions.
 EFFECTS is a list of `tui-physics-effect' values for an outer runtime to run."
   state actions effects)
 
+;;;; Plugins
+
+(cl-defstruct (tui-physics-kind
+               (:constructor tui-physics--kind-create))
+  "A node kind contributed by a plugin.  See function `tui-physics-kind'."
+  name validate expand measure layout paint)
+
+(cl-defstruct (tui-physics-plugin
+               (:constructor tui-physics--plugin-create))
+  "A named bundle of extensions.  See function `tui-physics-plugin'."
+  name version requires kinds effects wrap-reducer start)
+
+(cl-defstruct (tui-physics-registry
+               (:constructor tui-physics--registry-create))
+  "An immutable, conflict-checked collection of plugins."
+  plugins kinds effects)
+
+(defconst tui-physics-primitive-kinds '(row column stack text spacer)
+  "Node kinds implemented by the core.  Plugins cannot redefine them.")
+
+(defconst tui-physics--inherited-props
+  '(:width :height :min-width :max-width :min-height :max-height
+    :grow :focusable :disabled :face)
+  "Properties an expansion root inherits from the node it replaces.")
+
+(defconst tui-physics--expansion-limit 64
+  "Maximum number of nested expansions before reporting a cycle.")
+
+(defvar tui-physics-active-registry nil
+  "Registry consulted for plugin kinds, or nil for primitives only.
+Change it with `tui-physics-register-plugin', or bind it for a dynamic extent
+with `tui-physics-with-registry'.")
+
+(defun tui-physics-kind (name &rest definition)
+  "Define node kind NAME from the property list DEFINITION.
+
+A composite kind supplies only :expand, a function of NODE returning a
+replacement node built from other kinds.  The replacement takes over the key of
+NODE, and inherits its size, grow, focus and face properties unless it sets
+them itself.
+
+Any other kind supplies :measure, a function of NODE and CHILD-SIZES returning
+an intrinsic (WIDTH . HEIGHT) without padding, and at least one of:
+
+  :paint   function of NODE, WIDTH and HEIGHT returning a list of row strings;
+  :layout  function of NODE, INNER-RECT and CHILD-SIZES returning one
+           `tui-physics-rect' per child, in absolute cells.
+
+CHILD-SIZES is a list of (WIDTH . HEIGHT).  WIDTH, HEIGHT and INNER-RECT exclude
+padding.  Kinds without :layout cannot have children.
+
+Every kind may supply :validate, a function of NODE that signals an error when
+its properties are malformed.  All functions must be pure."
+  (unless (and name (symbolp name))
+    (error "Kind name must be a non-nil symbol: %S" name))
+  (when (memq name tui-physics-primitive-kinds)
+    (error "Cannot redefine primitive kind: %S" name))
+  (let ((expand (plist-get definition :expand))
+        (measure (plist-get definition :measure))
+        (layout (plist-get definition :layout))
+        (paint (plist-get definition :paint)))
+    (if expand
+        (when (or measure layout paint)
+          (error "Kind %S mixes :expand with :measure, :layout or :paint" name))
+      (unless (and measure (or layout paint))
+        (error "Kind %S needs :expand, or :measure with :layout or :paint"
+               name)))
+    (tui-physics--kind-create
+     :name name :validate (plist-get definition :validate)
+     :expand expand :measure measure :layout layout :paint paint)))
+
+(defun tui-physics-plugin (&rest declaration)
+  "Create a plugin from the property list DECLARATION.
+
+  :name          symbol identifying the plugin (required);
+  :version       informational version string;
+  :requires      names of plugins that must be registered earlier;
+  :kinds         list of `tui-physics-kind' values;
+  :effects       alist of (EFFECT-TYPE . HANDLER);
+  :wrap-reducer  function from a reducer to a reducer;
+  :start         function of an app, called when it starts.
+
+The core interprets only :kinds.  The remaining extension points describe work
+for an outer runtime such as `tui-physics-app'.  Creating a plugin has no side
+effects."
+  (let ((name (plist-get declaration :name))
+        (kinds (plist-get declaration :kinds))
+        (effects (plist-get declaration :effects)))
+    (unless (and name (symbolp name))
+      (error "Plugin requires a symbol :name"))
+    (unless (cl-every #'tui-physics-kind-p kinds)
+      (error "Plugin %S :kinds must contain `tui-physics-kind' values" name))
+    (unless (cl-every (lambda (entry)
+                        (and (consp entry) (symbolp (car entry))
+                             (functionp (cdr entry))))
+                      effects)
+      (error "Plugin %S :effects must be an alist of functions" name))
+    (tui-physics--plugin-create
+     :name name :version (plist-get declaration :version)
+     :requires (plist-get declaration :requires)
+     :kinds kinds :effects effects
+     :wrap-reducer (plist-get declaration :wrap-reducer)
+     :start (plist-get declaration :start))))
+
+(defun tui-physics-registry (&rest plugins)
+  "Return a registry of PLUGINS.
+Signal an error for duplicate plugins, kinds or effect types, and for
+requirements that are not satisfied by an earlier plugin."
+  (let (names kinds effects)
+    (dolist (plugin plugins)
+      (unless (tui-physics-plugin-p plugin)
+        (error "Not a TUI plugin: %S" plugin))
+      (let ((name (tui-physics-plugin-name plugin)))
+        (when (memq name names)
+          (error "Duplicate plugin: %S" name))
+        (dolist (requirement (tui-physics-plugin-requires plugin))
+          (unless (memq requirement names)
+            (error "Plugin %S requires %S to be registered first"
+                   name requirement)))
+        (push name names)
+        (dolist (kind (tui-physics-plugin-kinds plugin))
+          (let ((kind-name (tui-physics-kind-name kind)))
+            (when (assq kind-name kinds)
+              (error "Plugin %S redefines kind %S" name kind-name))
+            (push (cons kind-name kind) kinds)))
+        (dolist (effect (tui-physics-plugin-effects plugin))
+          (when (assq (car effect) effects)
+            (error "Plugin %S redefines effect %S" name (car effect)))
+          (push effect effects))))
+    (tui-physics--registry-create
+     :plugins plugins :kinds kinds :effects effects)))
+
+(defun tui-physics-registry-add (registry &rest plugins)
+  "Return a new registry extending REGISTRY with PLUGINS.
+REGISTRY may be nil and is not modified.  A plugin whose name is already present
+replaces the earlier one in place, so reloading a plugin file is safe."
+  (let ((all (and registry
+                  (copy-sequence (tui-physics-registry-plugins registry)))))
+    (dolist (plugin plugins)
+      (unless (tui-physics-plugin-p plugin)
+        (error "Not a TUI plugin: %S" plugin))
+      (let ((existing (cl-member (tui-physics-plugin-name plugin) all
+                                 :key #'tui-physics-plugin-name)))
+        (if existing
+            (setcar existing plugin)
+          (setq all (append all (list plugin))))))
+    (apply #'tui-physics-registry all)))
+
+(defun tui-physics-register-plugin (plugin)
+  "Add PLUGIN to `tui-physics-active-registry' and return PLUGIN."
+  (setq tui-physics-active-registry
+        (tui-physics-registry-add tui-physics-active-registry plugin))
+  plugin)
+
+(defmacro tui-physics-with-registry (registry &rest body)
+  "Evaluate BODY with REGISTRY as the active registry."
+  (declare (indent 1) (debug t))
+  `(let ((tui-physics-active-registry ,registry))
+     ,@body))
+
+(defun tui-physics--find-kind (name)
+  "Return the active plugin kind called NAME, or nil."
+  (and tui-physics-active-registry
+       (cdr (assq name (tui-physics-registry-kinds
+                        tui-physics-active-registry)))))
+
+;;;; Scenes
+
 (defvar-local tui-physics-buffer-frame nil
   "Last `tui-physics-frame' projected into the current buffer.
 This is projection metadata, never application state.")
@@ -73,9 +246,10 @@ This is projection metadata, never application state.")
   "Create a declarative node from DECLARATION.
 
 DECLARATION accepts :kind, :key, :props and :children.  :kind is required.
-Layout primitives are `row', `column', `stack', `text' and `spacer'.  Structural
-validation is deliberately separate from backend projection so applications can
-construct and inspect scenes before rendering them."
+Layout primitives are `row', `column', `stack', `text' and `spacer'; plugins
+may contribute more kinds.  Structural validation is deliberately separate from
+backend projection so applications can construct and inspect scenes before
+rendering them."
   (let ((kind (plist-get declaration :kind))
         (key (plist-get declaration :key))
         (props (or (plist-get declaration :props) nil))
@@ -110,14 +284,70 @@ construct and inspect scenes before rendering them."
       (error "%s must be a non-negative integer or `fill' on node %S"
              property (tui-physics-node-key node)))))
 
+(defun tui-physics--adopt (node replacement)
+  "Return REPLACEMENT carrying the identity and layout properties of NODE."
+  (unless (tui-physics-node-p replacement)
+    (error "Kind %S must expand to a TUI node" (tui-physics-node-kind node)))
+  (let ((source (tui-physics-node-props node))
+        (props (tui-physics-node-props replacement))
+        inherited)
+    (dolist (property tui-physics--inherited-props)
+      (when (and (plist-member source property)
+                 (not (plist-member props property)))
+        (setq inherited (append inherited
+                                (list property (plist-get source property))))))
+    (tui-physics--node-create
+     :kind (tui-physics-node-kind replacement)
+     :key (or (tui-physics-node-key node) (tui-physics-node-key replacement))
+     :props (append inherited props)
+     :children (tui-physics-node-children replacement))))
+
+(defun tui-physics--expand (node depth)
+  "Expand composite kinds in NODE, having already expanded DEPTH levels."
+  (let ((kind (tui-physics--find-kind (tui-physics-node-kind node))))
+    (when (and kind (tui-physics-kind-validate kind))
+      (funcall (tui-physics-kind-validate kind) node))
+    (cond
+     ((and kind (tui-physics-kind-expand kind))
+      (when (>= depth tui-physics--expansion-limit)
+        (error "Kind %S expands without end" (tui-physics-node-kind node)))
+      (tui-physics--expand
+       (tui-physics--adopt node (funcall (tui-physics-kind-expand kind) node))
+       (1+ depth)))
+     ((tui-physics-node-children node)
+      (tui-physics--node-create
+       :kind (tui-physics-node-kind node)
+       :key (tui-physics-node-key node)
+       :props (tui-physics-node-props node)
+       :children (mapcar (lambda (child) (tui-physics--expand child depth))
+                         (tui-physics-node-children node))))
+     (t node))))
+
+(defun tui-physics-expand (scene)
+  "Return SCENE with every composite plugin kind replaced by its expansion.
+Layout, measurement, validation and focus all operate on this expanded scene."
+  (unless (tui-physics-node-p scene)
+    (error "Scene root must be a TUI node"))
+  (tui-physics--expand scene 0))
+
 (defun tui-physics-validate-scene (node)
   "Validate NODE as a renderer-independent scene and return NODE.
 
 Keys are optional, but every non-nil key must be unique within a scene.  A
 focusable node must have a key.  Physical size, gap, padding and grow values
-must be non-negative integers; width and height may additionally be `fill'."
-  (unless (tui-physics-node-p node)
-    (error "Scene root must be a TUI node"))
+must be non-negative integers; width and height may additionally be `fill'.
+Composite kinds are validated in expanded form."
+  (tui-physics--prepare node)
+  node)
+
+(defun tui-physics--prepare (scene)
+  "Return the expanded, validated form of SCENE."
+  (let ((node (tui-physics-expand scene)))
+    (tui-physics--validate-expanded node)
+    node))
+
+(defun tui-physics--validate-expanded (node)
+  "Signal an error unless NODE is a structurally valid expanded scene."
   (let ((seen (make-hash-table :test #'equal)))
     (tui-physics-walk
      node
@@ -144,8 +374,7 @@ must be non-negative integers; width and height may additionally be `fill'."
                  (maximum (plist-get props (cdr bounds))))
              (when (and minimum maximum (> minimum maximum))
                (error "%s exceeds %s on node %S"
-                      (car bounds) (cdr bounds) key)))))))
-    node))
+                      (car bounds) (cdr bounds) key)))))))))
 
 (defun tui-physics-rect (x y width height)
   "Create a cell rectangle at X,Y with WIDTH and HEIGHT."
@@ -223,7 +452,16 @@ must be non-negative integers; width and height may additionally be `fill'."
       ('spacer
        (setq width 0 height 0))
       (_
-       (error "Unsupported layout kind: %S" kind)))
+       (let ((definition (tui-physics--find-kind kind)))
+         (unless definition
+           (error "Unsupported layout kind: %S" kind))
+         (let ((size (funcall (tui-physics-kind-measure definition)
+                              node sizes)))
+           (unless (and (consp size)
+                        (tui-physics--nonnegative-integer-p (car size))
+                        (tui-physics--nonnegative-integer-p (cdr size)))
+             (error "Kind %S measured an invalid size: %S" kind size))
+           (setq width (car size) height (cdr size))))))
     (setq width (+ width (* 2 padding))
           height (+ height (* 2 padding)))
     (let ((width-spec (plist-get props :width))
@@ -237,8 +475,7 @@ must be non-negative integers; width and height may additionally be `fill'."
 
 (defun tui-physics-measure (node)
   "Return intrinsic WIDTH . HEIGHT for validated NODE."
-  (tui-physics-validate-scene node)
-  (tui-physics--intrinsic-size node))
+  (tui-physics--intrinsic-size (tui-physics--prepare node)))
 
 (defun tui-physics--axis-property (axis)
   "Return the dimension property for AXIS."
@@ -265,41 +502,55 @@ must be non-negative integers; width and height may additionally be `fill'."
          (spec (plist-get props (tui-physics--axis-property axis))))
     (or explicit (and (eq spec 'fill) 1) 0)))
 
+(defun tui-physics--distribute (amount weights)
+  "Split AMOUNT cells by WEIGHTS, handing remainders out in order."
+  (let* ((total (apply #'+ weights))
+         (shares (mapcar (lambda (weight)
+                           (if (> total 0) (/ (* amount weight) total) 0))
+                         weights))
+         (left (if (> total 0) (- amount (apply #'+ shares)) 0)))
+    ;; Fewer cells remain than there are positive weights, so one pass suffices.
+    (cl-mapcar (lambda (share weight)
+                 (if (and (> left 0) (> weight 0))
+                     (progn (setq left (1- left)) (1+ share))
+                   share))
+               shares weights)))
+
 (defun tui-physics--axis-allocations (children axis available gap)
   "Allocate AVAILABLE cells among CHILDREN along AXIS with GAP cells.
 
 Intrinsic/fixed bases are conserved.  Positive remaining space is distributed
-by :grow weight.  Overflow is not silently shrunk; descendants are instead
-clipped by the bounded parent viewport."
-  (let* ((bases (mapcar (lambda (child) (tui-physics--axis-base child axis))
+by :grow weight; a child that would exceed its maximum stops there and the rest
+is shared among the others.  Overflow is not silently shrunk; descendants are
+instead clipped by the bounded parent viewport."
+  (let* ((sizes (mapcar (lambda (child) (tui-physics--axis-base child axis))
                         children))
          (weights (mapcar (lambda (child) (tui-physics--grow-weight child axis))
                           children))
-         (gap-total (* gap (max 0 (1- (length children)))))
-         (remaining (max 0 (- available gap-total
-                              (cl-loop for base in bases sum base))))
-         (weight-total (cl-loop for weight in weights sum weight))
-         (extras (make-list (length children) 0)))
-    (when (> weight-total 0)
-      (let ((distributed 0)
-            (index 0))
-        (dolist (weight weights)
-          (let ((extra (/ (* remaining weight) weight-total)))
-            (setf (nth index extras) extra)
-            (setq distributed (+ distributed extra)
-                  index (1+ index))))
-        (let ((left (- remaining distributed))
-              (cursor 0))
-          (while (> left 0)
-            (when (> (nth cursor weights) 0)
-              (setf (nth cursor extras) (1+ (nth cursor extras)))
-              (setq left (1- left)))
-            (setq cursor (mod (1+ cursor) (length children)))))))
-    (cl-mapcar #'+ bases extras)))
+         (available (- available (* gap (max 0 (1- (length children))))))
+         (settled nil))
+    (while (not settled)
+      (let* ((remaining (max 0 (- available (apply #'+ sizes))))
+             (grown (cl-mapcar #'+ sizes
+                               (tui-physics--distribute remaining weights)))
+             (bounded (cl-mapcar
+                       (lambda (child size)
+                         (tui-physics--clamp-dimension child axis size))
+                       children grown)))
+        (if (equal grown bounded)
+            (setq sizes grown settled t)
+          ;; Freeze the children that hit their maximum, then share again.
+          (cl-loop for cell on sizes
+                   for weight on weights
+                   for size in grown
+                   for limit in bounded
+                   unless (= size limit)
+                   do (setcar cell limit) (setcar weight 0)))))
+    sizes))
 
-(defun tui-physics--inner-rect (node rect)
-  "Return RECT reduced by NODE uniform padding."
-  (let* ((padding (tui-physics--padding node))
+(defun tui-physics--inner-rect (rect padding)
+  "Return RECT reduced by uniform PADDING, or RECT itself when it is nil."
+  (let* ((padding (or padding 0))
          (width (max 0 (- (tui-physics-rect-width rect) (* 2 padding))))
          (height (max 0 (- (tui-physics-rect-height rect) (* 2 padding)))))
     (tui-physics-rect (+ (tui-physics-rect-x rect) padding)
@@ -324,12 +575,18 @@ clipped by the bounded parent viewport."
                      :props (copy-sequence (tui-physics-node-props node))))
          (children (tui-physics-node-children node))
          (kind (tui-physics-node-kind node))
-         (inner (tui-physics--inner-rect node rect))
+         (inner (tui-physics--inner-rect rect (tui-physics--padding node)))
+         (definition (tui-physics--find-kind kind))
          (result (list placement)))
     (pcase kind
       ((or 'text 'spacer)
        (when children
-         (error "%S nodes cannot contain children" kind)))
+         (error "%S nodes cannot contain children" kind))
+       (when (eq kind 'text)
+         (setf (tui-physics-placement-content placement)
+               (split-string (or (plist-get (tui-physics-node-props node) :text)
+                                 "")
+                             "\n"))))
       ('row
        (let* ((gap (tui-physics--gap node))
               (allocations (tui-physics--axis-allocations
@@ -372,8 +629,43 @@ clipped by the bounded parent viewport."
                                           (tui-physics-rect-height inner)))))
            (setq result
                  (append result (tui-physics--layout-node child child-rect clip))))))
+      ((guard definition)
+       (when (tui-physics-kind-paint definition)
+         (setf (tui-physics-placement-content placement)
+               (tui-physics--plugin-content definition node inner)))
+       (when children
+         (cl-mapc
+          (lambda (child child-rect)
+            (setq result
+                  (append result (tui-physics--layout-node child child-rect clip))))
+          children (tui-physics--plugin-rects definition node inner))))
       (_ (error "Unsupported layout kind: %S" kind)))
     result))
+
+(defun tui-physics--plugin-content (definition node inner)
+  "Return the rows DEFINITION paints for NODE inside INNER."
+  (let ((rows (funcall (tui-physics-kind-paint definition) node
+                       (tui-physics-rect-width inner)
+                       (tui-physics-rect-height inner))))
+    (unless (and (listp rows) (cl-every #'stringp rows))
+      (error "Kind %S must paint a list of strings"
+             (tui-physics-kind-name definition)))
+    rows))
+
+(defun tui-physics--plugin-rects (definition node inner)
+  "Return the child rectangles DEFINITION assigns to NODE inside INNER."
+  (let ((name (tui-physics-kind-name definition))
+        (layout (tui-physics-kind-layout definition))
+        (children (tui-physics-node-children node)))
+    (unless layout
+      (error "%S nodes cannot contain children" name))
+    (let ((rects (funcall layout node inner
+                          (mapcar #'tui-physics--intrinsic-size children))))
+      (unless (and (listp rects)
+                   (= (length rects) (length children))
+                   (cl-every #'tui-physics-rect-p rects))
+        (error "Kind %S must return one rectangle per child" name))
+      rects)))
 
 (defun tui-physics-layout (scene width height)
   "Lay out SCENE within a WIDTH by HEIGHT terminal-cell viewport.
@@ -384,8 +676,8 @@ ancestors.  The returned `tui-physics-frame' is pure data."
   (unless (and (tui-physics--nonnegative-integer-p width)
                (tui-physics--nonnegative-integer-p height))
     (error "Viewport dimensions must be non-negative integers"))
-  (tui-physics-validate-scene scene)
-  (let ((viewport (tui-physics-rect 0 0 width height)))
+  (let ((scene (tui-physics--prepare scene))
+        (viewport (tui-physics-rect 0 0 width height)))
     (tui-physics--frame-create
      :width width
      :height height
@@ -399,10 +691,9 @@ ancestors.  The returned `tui-physics-frame' is pure data."
 
 (defun tui-physics-focus-order (scene)
   "Return stable keys for focusable nodes in deterministic SCENE order."
-  (tui-physics-validate-scene scene)
   (let (keys)
     (tui-physics-walk
-     scene
+     (tui-physics--prepare scene)
      (lambda (node)
        (let ((props (tui-physics-node-props node)))
          (when (and (plist-get props :focusable)
@@ -467,45 +758,75 @@ the transition, keeping IO and asynchronous work outside the deterministic core.
        (>= y (tui-physics-rect-y clip))
        (< y (+ (tui-physics-rect-y clip) (tui-physics-rect-height clip)))))
 
-(defun tui-physics--paint-placement (grid placement)
-  "Paint PLACEMENT fill and text into GRID.
+(defun tui-physics--paint-placement (grid faces placement)
+  "Paint PLACEMENT into the character GRID and the parallel FACES grid.
 
 Later placements overwrite earlier cells, giving `stack' a deterministic
-occlusion order.  This minimal backend accepts only display-width-one glyphs so
-one Lisp character always corresponds to exactly one terminal cell."
+occlusion order.  Text without a face keeps the face already below it, while
+:fill-char resets it.  This minimal backend accepts only display-width-one
+glyphs so one Lisp character always corresponds to exactly one terminal cell."
   (let* ((rect (tui-physics-placement-rect placement))
          (clip (tui-physics-placement-clip placement))
          (props (tui-physics-placement-props placement))
-         (fill (plist-get props :fill-char)))
-    (when fill
-      (unless (and (characterp fill) (= (char-width fill) 1))
-        (error ":fill-char must occupy exactly one display cell"))
-      (dotimes (dy (tui-physics-rect-height rect))
-        (dotimes (dx (tui-physics-rect-width rect))
-          (let ((x (+ (tui-physics-rect-x rect) dx))
-                (y (+ (tui-physics-rect-y rect) dy)))
-            (when (tui-physics--clip-contains-p clip x y)
-              (aset (aref grid y) x fill))))))
-    (when (eq (tui-physics-placement-kind placement) 'text)
-      (let ((x (tui-physics-rect-x rect))
-            (y (tui-physics-rect-y rect))
-            (start-x (tui-physics-rect-x rect)))
-        (dolist (character (string-to-list (or (plist-get props :text) "")))
-          (if (= character ?\n)
-              (setq x start-x y (1+ y))
+         (fill (plist-get props :fill-char))
+         (face (plist-get props :face)))
+    (when (or fill face)
+      (when fill
+        (unless (and (characterp fill) (= (char-width fill) 1))
+          (error ":fill-char must occupy exactly one display cell")))
+      (dotimes (dy (tui-physics-rect-height clip))
+        (dotimes (dx (tui-physics-rect-width clip))
+          (let ((x (+ (tui-physics-rect-x clip) dx))
+                (y (+ (tui-physics-rect-y clip) dy)))
+            (when fill
+              (aset (aref grid y) x fill))
+            (aset (aref faces y) x face)))))
+    (let* ((inner (tui-physics--inner-rect rect (plist-get props :padding)))
+           (visible (tui-physics-rect-intersection inner clip))
+           (y (tui-physics-rect-y inner)))
+      (dolist (row (tui-physics-placement-content placement))
+        (dotimes (index (length row))
+          (let ((character (aref row index))
+                (x (+ (tui-physics-rect-x inner) index)))
             (unless (= (char-width character) 1)
               (error "Text projection currently requires display-width-one glyphs"))
-            (when (tui-physics--clip-contains-p clip x y)
-              (aset (aref grid y) x character))
-            (setq x (1+ x))))))))
+            (when (tui-physics--clip-contains-p visible x y)
+              (aset (aref grid y) x character)
+              (let ((own (get-text-property index 'face row)))
+                (when own
+                  (aset (aref faces y) x own))))))
+        (setq y (1+ y))))))
 
-(defun tui-physics-render-frame-string (frame)
-  "Project FRAME to deterministic fixed-cell text."
-  (let ((grid (tui-physics--grid (tui-physics-frame-width frame)
-                                 (tui-physics-frame-height frame))))
+(defun tui-physics--style-row (row faces)
+  "Return ROW with the per-cell vector FACES applied as text properties."
+  (let ((start 0)
+        (width (length row)))
+    (while (< start width)
+      (let ((face (aref faces start))
+            (end (1+ start)))
+        (while (and (< end width) (equal face (aref faces end)))
+          (setq end (1+ end)))
+        (when face
+          (put-text-property start end 'face face row))
+        (setq start end))))
+  row)
+
+(defun tui-physics-render-frame-string (frame &optional styled)
+  "Project FRAME to deterministic fixed-cell text.
+The result carries `face' text properties only when STYLED is non-nil."
+  (let* ((width (tui-physics-frame-width frame))
+         (height (tui-physics-frame-height frame))
+         (grid (tui-physics--grid width height))
+         (faces (make-vector height nil)))
+    (dotimes (y height)
+      (aset faces y (make-vector width nil)))
     (dolist (placement (tui-physics-frame-placements frame))
-      (tui-physics--paint-placement grid placement))
-    (mapconcat #'identity (append grid nil) "\n")))
+      (tui-physics--paint-placement grid faces placement))
+    (mapconcat #'identity
+               (if styled
+                   (cl-mapcar #'tui-physics--style-row grid faces)
+                 (append grid nil))
+               "\n")))
 
 (defun tui-physics-render-string (scene width height)
   "Lay out SCENE in WIDTH by HEIGHT cells and return its text projection."
@@ -519,13 +840,15 @@ buffer.  This backend stores only the last projected frame as buffer metadata;
 application state remains owned by the caller."
   (let* ((target (or buffer (current-buffer)))
          (frame (tui-physics-layout scene width height))
-         (text (tui-physics-render-frame-string frame)))
+         (text (tui-physics-render-frame-string frame t)))
     (with-current-buffer target
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert text)
         (goto-char (point-min))
-        (special-mode)
+        ;; Entering a mode kills local variables, so do it only once.
+        (unless (derived-mode-p 'special-mode)
+          (special-mode))
         (setq-local truncate-lines t)
         (setq-local tui-physics-buffer-frame frame)))
     frame))

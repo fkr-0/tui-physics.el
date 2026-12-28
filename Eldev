@@ -2,3 +2,8 @@
 
 ;; Keep the bootstrap dependency-free. Add package archives only when a concrete
 ;; dependency is justified by the declarative UI/TUI architecture.
+
+;; Examples require each other by name and are covered by tests, but are not
+;; part of the installed package.
+(eldev-add-loading-roots '(test compile lint emacs exec eval) "examples")
+(setf eldev-main-fileset `(:and ,eldev-main-fileset (:not "./examples/")))

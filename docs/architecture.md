@@ -66,7 +66,7 @@ children   ordered child scene nodes
 
 Order is meaningful. Rows and columns use it spatially, focus uses depth-first scene order, and stacks use later-child-wins occlusion.
 
-The core currently recognizes five layout primitives: `row`, `column`, `stack`, `text`, and `spacer`. Adding a primitive should require deterministic measurement, deterministic placement, tests for clipping, and clear backend behavior.
+The core recognizes five layout primitives: `row`, `column`, `stack`, `text`, and `spacer`. Plugins add further kinds without changing the core. Adding a primitive should require deterministic measurement, deterministic placement, tests for clipping, and clear backend behavior.
 
 ## Measurement and allocation
 
@@ -88,7 +88,7 @@ fill          -> zero basis plus implicit grow weight 1
 otherwise     -> intrinsic basis
 ```
 
-The basis is then clamped by min/max. Remaining positive cells are distributed by `:grow` weight. Integer division is deterministic and remainder cells are handed to eligible children in scene order.
+The basis is then clamped by min/max. Remaining positive cells are distributed by `:grow` weight. A child that reaches its maximum stops there, and its surplus is distributed again among the others. Integer division is deterministic and remainder cells are handed to eligible children in scene order.
 
 If bases exceed the available viewport, the core does not mutate them to make the numbers look convenient. Children retain their physical rectangles and visibility is reduced by clipping.
 
@@ -140,7 +140,30 @@ actions  inspectable semantic facts produced by the transition
 effects  descriptions of IO/async work for an outer runtime
 ```
 
-No effect executor is provided. That prevents the core from accidentally becoming a scheduler, process manager, or application framework.
+The core provides no effect executor. That prevents it from accidentally becoming a scheduler, process manager, or application framework.
+
+## Runtime
+
+`tui-physics-app.el` is an optional outer runtime; the core never requires it. For each impulse it:
+
+1. calls the reducer and commits the returned state;
+2. runs the returned effects through handlers contributed by plugins;
+3. processes impulses those handlers sent, in order;
+4. projects the view once the queue is empty.
+
+A handler reports results only by sending impulses, so all state changes pass through the reducer. Stopping an app runs its registered cleanups, and impulses sent afterwards are ignored.
+
+## Plugins
+
+A plugin is a value, and a registry is an immutable, ordered collection of plugins. Building a registry checks every conflict and requirement, so an invalid combination fails before anything is drawn. `tui-physics-active-registry` selects the registry in use; it is the only ambient input to layout.
+
+Plugin kinds follow the same rules as primitives:
+
+- **Expansion comes first.** Composite kinds are replaced before validation, measurement, layout, and focus. Duplicate keys inside expansions are therefore caught like any others.
+- **Expansion preserves identity.** The replacement root takes the key of the original node.
+- **Layout resolves everything.** Painted rows are stored in the placement `content` slot. A backend needs only the frame, never the registry.
+- **Clipping is not delegated.** Whatever a plugin returns, the core clips it to the padded rectangle and to every ancestor.
+- **Kind functions are pure.** Anything impure belongs in an effect handler.
 
 ## Backend contract
 
@@ -165,7 +188,10 @@ Does it react to input or time?
   -> make it an impulse and reducer concern.
 
 Does it perform IO or async work?
-  -> return an effect; execute outside the core.
+  -> return an effect; execute it in a plugin's effect handler.
+
+Can it be built from existing kinds?
+  -> write a plugin kind instead of a new primitive.
 
 Does it depend on Emacs/terminal capabilities?
   -> put it behind a backend/capability boundary.
