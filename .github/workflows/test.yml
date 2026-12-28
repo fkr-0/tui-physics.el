@@ -8,6 +8,12 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: .github/scripts/check-version.sh
+
   test:
     runs-on: ubuntu-latest
     strategy:
